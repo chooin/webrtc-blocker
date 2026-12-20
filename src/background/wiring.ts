@@ -4,10 +4,10 @@ import { desiredRegistrations, needsRepair } from '../core/policy';
 import type { Settings } from '../core/types';
 import { isBlockEvent, isSyncRequest, type SyncResult } from '../shared/messages';
 import { getSettings, type SettingsArea } from '../shared/settings';
-import { clearSyncError, errorMessage, recordSyncError } from '../shared/sync-error';
+import { clearSyncError, errorMessage, readSyncError, recordSyncError } from '../shared/sync-error';
 import { refreshAction, type ActionLike } from './action';
 import { forgetTab, readCount, recordBlock, resetTab, type SessionArea } from './counter';
-import { syncBlocking, type IpPolicyLike, type ScriptingLike } from './sync';
+import { syncBlocking, syncIpPolicy, type IpPolicyLike, type ScriptingLike } from './sync';
 
 interface EventLike<Args extends unknown[]> {
   addListener(callback: (...args: Args) => void): void;
@@ -104,6 +104,16 @@ export function installListeners(env: BackgroundEnv): void {
     await clearSyncError(env.session);
   };
 
+  const syncIpPolicyOnce = async (): Promise<void> => {
+    try {
+      await syncIpPolicy(await getSettings(env.settingsArea), syncDeps);
+    } catch (error) {
+      await recordSyncError(env.session, error);
+      throw error;
+    }
+    await clearSyncError(env.session);
+  };
+
   /*
    * 同步必须串行。reconcile 的形状是「先读浏览器实际注册状态，再据此增删」，
    * 两次同步交叠时，后一次读到的是前一次改到一半的状态：轻则重复注册同一个 id
@@ -114,10 +124,13 @@ export function installListeners(env: BackgroundEnv): void {
    * 所以 then 的两个分支是同一个函数：失败不能把后面的同步全堵死。
    */
   let queue: Promise<void> = Promise.resolve();
-  const sync = (): Promise<void> => {
-    queue = queue.then(syncOnce, syncOnce);
+  const enqueueSync = (task: () => Promise<void>): Promise<void> => {
+    queue = queue.then(task, task);
     return queue;
   };
+
+  const sync = (): Promise<void> => enqueueSync(syncOnce);
+  const syncPolicyOnly = (): Promise<void> => enqueueSync(syncIpPolicyOnce);
 
   const runSync = (): void => run(sync(), '同步注册状态失败，扩展当前可能未在拦截');
 
@@ -127,13 +140,23 @@ export function installListeners(env: BackgroundEnv): void {
    * 而且不会有任何报错：popup 照着设置显示「已拦截」，其实一个页面都没拦。
    *
    * Service Worker 每次被唤醒都会跑到这里（每个标签页的每次导航都会唤醒它），
-   * 所以这里只读、只在真的失衡时才动手。无条件重新注册的代价太大。
+   * 所以这里只在注册集失衡时重注册。注册集完整时仍会重新下发全局 IP 策略，
+   * 避免浏览器或其它扩展改动该设置后第二道防线静默失效。
    */
   const repairIfNeeded = async (): Promise<void> => {
     const settings = await getSettings(env.settingsArea);
     const current = await env.scripting.getRegisteredContentScripts();
-    if (!needsRepair(current.map((script) => script.id), desiredRegistrations(settings))) return;
-    await sync();
+    const previousSyncError = await readSyncError(env.session);
+    if (
+      previousSyncError !== null ||
+      needsRepair(current.map((script) => script.id), desiredRegistrations(settings))
+    ) {
+      await sync();
+      return;
+    }
+    // 注册集可能仍然完整，但 privacy.network 是全局设置，可能被浏览器或其它扩展改过。
+    // 冷启动时重新下发它，才能保证第二道防线不会静默失效。
+    await syncPolicyOnly();
   };
 
   env.onInstalled.addListener(() => {

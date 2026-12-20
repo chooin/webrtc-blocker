@@ -4,6 +4,35 @@ export interface SessionArea {
   remove(keys: string | string[]): Promise<void>;
 }
 
+type CounterTask<T> = () => Promise<T>;
+
+/**
+ * storage.session 没有原子自增。按 session 和标签页串行化读改写，
+ * 防止两个页面事件同时读到同一个旧值后互相覆盖。
+ */
+const queues = new WeakMap<SessionArea, Map<number, Promise<void>>>();
+
+function enqueue<T>(tabId: number, session: SessionArea, task: CounterTask<T>): Promise<T> {
+  let sessionQueues = queues.get(session);
+  if (sessionQueues === undefined) {
+    sessionQueues = new Map();
+    queues.set(session, sessionQueues);
+  }
+
+  const previous = sessionQueues.get(tabId) ?? Promise.resolve();
+  let tail!: Promise<void>;
+  const current = previous.then(task);
+  tail = current.then(
+    () => undefined,
+    () => undefined,
+  );
+  sessionQueues.set(tabId, tail);
+
+  return current.finally(() => {
+    if (sessionQueues?.get(tabId) === tail) sessionQueues.delete(tabId);
+  });
+}
+
 export function counterKey(tabId: number): string {
   return `blocked:${tabId}`;
 }
@@ -22,14 +51,16 @@ export async function readCount(tabId: number, session: SessionArea): Promise<nu
  * 两个写入者各写各的，就会出现「刚写上的 OFF 被一次计数更新抹成空」这种覆盖。
  */
 export async function recordBlock(tabId: number, session: SessionArea): Promise<number> {
-  const next = (await readCount(tabId, session)) + 1;
-  await session.set({ [counterKey(tabId)]: next });
-  return next;
+  return enqueue(tabId, session, async () => {
+    const next = (await readCount(tabId, session)) + 1;
+    await session.set({ [counterKey(tabId)]: next });
+    return next;
+  });
 }
 
 /** 标签页仍然存在（例如刚开始导航）时的重置：只清计数，重画交给调用方。 */
 export async function resetTab(tabId: number, session: SessionArea): Promise<void> {
-  await session.remove(counterKey(tabId));
+  await enqueue(tabId, session, () => session.remove(counterKey(tabId)));
 }
 
 /**
@@ -38,5 +69,5 @@ export async function resetTab(tabId: number, session: SessionArea): Promise<voi
  * 那是每关一个标签页就必然发生一次的失败，所以这条路径绝不能顺手去重画。
  */
 export async function forgetTab(tabId: number, session: SessionArea): Promise<void> {
-  await session.remove(counterKey(tabId));
+  await enqueue(tabId, session, () => session.remove(counterKey(tabId)));
 }

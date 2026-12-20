@@ -303,11 +303,23 @@ describe('Service Worker 冷启动自检', () => {
     expect(calls).toContain(`register:${RTC_SCRIPT_ID}`);
   });
 
-  it('注册齐全时只读不写——每次唤醒都无条件重注册的代价太大', async () => {
+  it('注册齐全时不重注册，但会重新下发全局 IP 策略', async () => {
     const { env, settle, calls } = fakeEnv({ initialRegistered: [{ id: RTC_SCRIPT_ID }] });
     installListeners(env);
     await settle();
-    expect(calls).toEqual([]);
+    expect(calls).toEqual(['ip:disable_non_proxied_udp']);
+  });
+
+  it('已有同步错误时，即使注册 id 齐全也会重跑完整同步', async () => {
+    const { env, settle, calls, sessionStore } = fakeEnv({
+      initialRegistered: [{ id: RTC_SCRIPT_ID }],
+    });
+    sessionStore[SYNC_ERROR_KEY] = { message: '上一次同步失败', at: 1 };
+    installListeners(env);
+    await settle();
+    expect(calls).toContain('update');
+    expect(calls).toContain('ip:disable_non_proxied_udp');
+    expect(SYNC_ERROR_KEY in sessionStore).toBe(false);
   });
 
   it('残留了不该在的注册时同样会修', async () => {
@@ -353,7 +365,7 @@ describe('popup 发起的同步请求', () => {
     });
     await settle();
     expect(answered).toBe(false);
-    expect(calls).toEqual([]);
+    expect(calls).toEqual(['ip:disable_non_proxied_udp']);
   });
 });
 
