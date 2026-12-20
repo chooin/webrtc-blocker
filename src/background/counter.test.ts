@@ -48,6 +48,36 @@ describe('recordBlock', () => {
     const { session } = fakeSession({ [counterKey(9)]: 'oops' });
     await expect(recordBlock(9, session)).resolves.toBe(1);
   });
+
+  it('并发拦截事件也不会丢计数', async () => {
+    const { session, store } = fakeSession();
+    let markFirstGetStarted: (() => void) | undefined;
+    const firstGetStarted = new Promise<void>((resolve) => {
+      markFirstGetStarted = resolve;
+    });
+    let releaseFirstGet: (() => void) | undefined;
+    const firstGetGate = new Promise<void>((resolve) => {
+      releaseFirstGet = resolve;
+    });
+    let gets = 0;
+    const originalGet = session.get;
+    session.get = async (keys) => {
+      gets += 1;
+      if (gets === 1) {
+        markFirstGetStarted?.();
+        await firstGetGate;
+      }
+      return originalGet(keys);
+    };
+
+    const first = recordBlock(3, session);
+    await firstGetStarted;
+    const second = recordBlock(3, session);
+    releaseFirstGet?.();
+
+    await expect(Promise.all([first, second])).resolves.toEqual([1, 2]);
+    expect(store[counterKey(3)]).toBe(2);
+  });
 });
 
 describe('readCount / resetTab', () => {

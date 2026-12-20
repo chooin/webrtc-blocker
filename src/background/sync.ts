@@ -18,6 +18,10 @@ export interface SyncDeps {
   ipPolicy: IpPolicyLike;
 }
 
+export async function syncIpPolicy(settings: Settings, deps: SyncDeps): Promise<void> {
+  await deps.ipPolicy.set({ value: ipHandlingPolicy(settings) });
+}
+
 async function syncScripts(settings: Settings, deps: SyncDeps): Promise<void> {
   const current = await deps.scripting.getRegisteredContentScripts();
   const plan = reconcile(
@@ -52,7 +56,7 @@ export async function syncBlocking(settings: Settings, deps: SyncDeps): Promise<
   }
 
   try {
-    await deps.ipPolicy.set({ value: ipHandlingPolicy(settings) });
+    await syncIpPolicy(settings, deps);
   } catch (error) {
     // 先发生的失败信息更接近根因，故只在还没有失败时才记录这一个。
     failure ??= { error };
